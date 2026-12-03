@@ -1,13 +1,15 @@
-use crate::metrics::MetricsCollector;
+use crate::memory::{MemoryReport, parse_memory_info};
+use crate::metrics::{MetricsCollector, memory_by_class, samples};
 use redis::aio::ConnectionManager;
-use rmcp::ServerHandler;
 use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::{Json, ServerHandler, tool, tool_router};
 
 pub(crate) struct Wyrm {
     connection: ConnectionManager,
     metrics: MetricsCollector,
 }
 
+#[tool_router(server_handler)]
 impl Wyrm {
     pub(crate) fn new(connection: ConnectionManager, metrics: MetricsCollector) -> Self {
         Self {
@@ -26,10 +28,29 @@ impl Wyrm {
         let raw: String = command.query_async(&mut conn).await?;
         Ok(raw)
     }
-}
 
-impl ServerHandler for Wyrm {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    async fn collect_memory_report(&self) -> anyhow::Result<MemoryReport> {
+        let info = self.run_command("INFO MEMORY").await?;
+        let snapshot = parse_memory_info(&info)?;
+
+        let samples = samples(&self.metrics.fetch().await?)?;
+        let mem_by_class = memory_by_class(&samples)?;
+
+        Ok(MemoryReport::new(snapshot, mem_by_class))
+    }
+
+    #[tool(
+        description = "Return a point-in-time report of Dragonfly memory usage in bytes \
+        including process RSS, used memory, the configured memory limit, \
+        the RSS-minus-used-memory gap, and usage by memory class."
+    )]
+    async fn report_memory(&self) -> CallResult<MemoryReport> {
+        let report = self
+            .collect_memory_report()
+            .await
+            .map_err(|err| format!("Failed to collect memory report: {err}"))?;
+        Ok(Json(report))
     }
 }
+
+type CallResult<T> = Result<Json<T>, String>;

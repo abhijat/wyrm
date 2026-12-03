@@ -1,5 +1,27 @@
 use crate::parsing::info_iterator;
 use rmcp::schemars;
+use std::collections::HashMap;
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct MemoryReport {
+    pub(crate) used_memory: Option<u64>,
+    pub(crate) used_memory_rss: Option<u64>,
+    pub(crate) maxmemory: Option<u64>,
+    pub(crate) rss_gap_bytes: Option<i128>,
+    pub(crate) memory_by_class: HashMap<String, u64>,
+}
+
+impl MemoryReport {
+    pub(crate) fn new(snapshot: MemorySnapshot, memory_by_class: HashMap<String, u64>) -> Self {
+        Self {
+            used_memory: snapshot.used_memory,
+            used_memory_rss: snapshot.used_memory_rss,
+            maxmemory: snapshot.maxmemory,
+            rss_gap_bytes: snapshot.rss_gap_bytes(),
+            memory_by_class,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct MemoryConsumers {
@@ -18,7 +40,7 @@ pub(crate) struct MemoryConsumers {
 pub(crate) struct MemorySnapshot {
     pub(crate) used_memory: Option<u64>,
     pub(crate) used_memory_rss: Option<u64>,
-    maxmemory: Option<u64>,
+    pub(crate) maxmemory: Option<u64>,
     pub(crate) named_consumers: MemoryConsumers,
 }
 
