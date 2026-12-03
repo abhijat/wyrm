@@ -1,9 +1,6 @@
-METRICS_URL ?= http://127.0.0.1:6379/metrics
-
-INSPECTOR = npx @modelcontextprotocol/inspector --cli \
-	-e WYRM_METRICS_URL=$(METRICS_URL) cargo run --quiet
+CONFIG ?= wyrm.toml
 
 .PHONY: tools
 
 tools:
-	$(INSPECTOR) --method tools/list
+	npx @modelcontextprotocol/inspector --cli --method tools/list -- cargo run --quiet -- --config-file "$(CONFIG)"
