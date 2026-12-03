@@ -21,6 +21,14 @@ pub(crate) struct MemorySnapshot {
     pub(crate) named_consumers: MemoryConsumers,
 }
 
+impl MemorySnapshot {
+    pub(crate) fn rss_gap_bytes(&self) -> Option<i128> {
+        let used = self.used_memory? as i128;
+        let rss = self.used_memory_rss? as i128;
+        Some(rss - used)
+    }
+}
+
 pub(crate) fn parse_memory_info(input: &str) -> anyhow::Result<MemorySnapshot> {
     let mut snapshot = MemorySnapshot::default();
     for (k, v) in info_iterator(input) {
@@ -70,4 +78,25 @@ pub(crate) fn parse_memory_info(input: &str) -> anyhow::Result<MemorySnapshot> {
         }
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rss_gap_bytes_cases() {
+        let delta = parse_memory_info("# Memory\r\nused_memory:1000\r\nused_memory_rss:1400\r\n")
+            .unwrap()
+            .rss_gap_bytes();
+        assert_eq!(delta, Some(400));
+        let delta = parse_memory_info("# Memory\r\nused_memory:1000\r\nused_memory_rss:400\r\n")
+            .unwrap()
+            .rss_gap_bytes();
+        assert_eq!(delta, Some(-600));
+        let delta = parse_memory_info("# Memory\r\nused_memoryX:1000\r\nused_memory_rss:400\r\n")
+            .unwrap()
+            .rss_gap_bytes();
+        assert!(delta.is_none());
+    }
 }
