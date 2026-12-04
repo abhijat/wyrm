@@ -23,13 +23,19 @@ and to update
 
 ## Run
 
-After any of the above, the `wyrm` executable can be run.
+Create a `wyrm.toml` with the Dragonfly connection URL and its HTTP metrics endpoint.
+Both fields are required.
 
-## Command Autogeneration
+```toml
+dragonfly_url = "redis://127.0.0.1:6379"
+metrics_url = "http://127.0.0.1:6379/metrics"
+```
 
-Dragonfly's RESP commands are generated at from [json schema](commands.json). Each entry in that file is
-converted to a tool call registered with the server. The tool call results in RESP command sent to connected server, and
-the response is converted from redis type to json value before returning.
+Start Wyrm with the config file path.
 
-Note that the string itself is compiled into the binary, so the json file does not need to be distributed with the
-binary.
+```sh
+wyrm --config-file wyrm.toml
+```
+
+From a source checkout, run `make tools` to list MCP tools using `wyrm.toml`.
+To use another file, run `make tools CONFIG=/path/to/config.toml`.
