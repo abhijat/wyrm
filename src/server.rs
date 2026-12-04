@@ -1,8 +1,8 @@
-use crate::memory::{MemoryReport, parse_memory_info};
+use crate::memory::{MemoryDelta, MemoryReport, parse_memory_info};
 use crate::metrics::{MetricsCollector, memory_by_class, samples};
 use redis::aio::ConnectionManager;
-use rmcp::model::{ServerCapabilities, ServerConfig};
-use rmcp::{Json, ServerHandler, tool, tool_router};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{Json, tool, tool_router};
 
 pub(crate) struct Wyrm {
     connection: ConnectionManager,
@@ -40,16 +40,39 @@ impl Wyrm {
     }
 
     #[tool(
-        description = "Inspect current memory usage on one Dragonfly instance. Returns heap usage, \
-        process RSS, RSS minus heap usage, the configured memory limit, and gauges by memory class. \
-        Memory values are in bytes. Includes the current client connection count for interpreting \
-        connection memory usage."
+        description = "Inspect current Dragonfly heap usage, process RSS, RSS minus heap usage, \
+        memory limit, memory by class (all in bytes), and connected client count. Call with no \
+        arguments to take a snapshot. To compare two snapshots, pass the earlier report from \
+        the same instance as baseline. The response adds the net changes in client count and \
+        direct connection memory between the two collection times."
     )]
-    async fn report_memory(&self) -> Result<Json<MemoryReport>, String> {
-        let report = self
+    async fn report_memory(
+        &self,
+        Parameters(ReportMemoryParams { baseline }): Parameters<ReportMemoryParams>,
+    ) -> Result<Json<ReportMemoryResponse>, String> {
+        let current = self
             .collect_memory_report()
             .await
             .map_err(|err| format!("Failed to collect memory report: {err}"))?;
-        Ok(Json(report))
+        let delta = baseline.map(|baseline| current.delta_since(&baseline));
+        Ok(Json(ReportMemoryResponse { current, delta }))
     }
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+struct ReportMemoryParams {
+    /// Optional earlier snapshot from the same Dragonfly instance. Pass the structuredContent
+    /// object returned by a previous report_memory call, including its collected_at timestamp.
+    baseline: Option<MemoryReport>,
+}
+
+/// Current snapshot fields appear at the top level. Supplying a baseline also returns a delta.
+#[derive(serde::Serialize, rmcp::schemars::JsonSchema)]
+struct ReportMemoryResponse {
+    #[serde(flatten)]
+    current: MemoryReport,
+
+    /// Net changes from the supplied baseline to the current snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta: Option<MemoryDelta>,
 }

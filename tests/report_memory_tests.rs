@@ -254,6 +254,17 @@ async fn connection_dominated_workload() -> Result<()> {
         connected_clients(&while_connected).await?,
         baseline_clients + 32
     );
+
+    let args = [("baseline".to_owned(), clients_before.clone())];
+    let request =
+        CallToolRequestParams::new("report_memory").with_arguments(args.into_iter().collect());
+
+    let reply = wyrm.call_tool(request).await?;
+    let reply = reply.structured_content.context("no content")?;
+    let delta = reply.get("delta").context("no delta field")?;
+    let delta = delta.get("connected_clients").context("no field")?.as_u64();
+    assert_eq!(delta, Some(32));
+
     drop(clients);
 
     let mut poller = async || -> Result<()> {

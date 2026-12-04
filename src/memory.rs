@@ -1,10 +1,30 @@
 use crate::parsing::info_iterator;
+use chrono::{DateTime, Utc};
 use rmcp::schemars;
 use std::collections::HashMap;
 
+/// Each change is the current value minus the baseline value. Zero means the endpoint
+/// values were equal. A null change means the measurement was missing from either snapshot.
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct MemoryDelta {
+    /// UTC collection time of the baseline snapshot.
+    from: DateTime<Utc>,
+    /// UTC collection time of the current snapshot.
+    to: DateTime<Utc>,
+    /// Signed change in the number of connected clients.
+    connected_clients: Option<i128>,
+    /// Signed change in direct connection memory, in bytes, from memory_by_class.connection.
+    connection_bytes: Option<i128>,
+}
+
+fn delta(after: Option<u64>, before: Option<u64>) -> Option<i128> {
+    let delta = i128::from(after?) - i128::from(before?);
+    Some(delta)
+}
+
 /// Memory usage and client connection count for one Dragonfly instance.
 /// A null value means the measurement was unavailable.
-#[derive(serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct MemoryReport {
     /// Heap usage in bytes reported by Dragonfly's INFO MEMORY.
     pub(crate) used_memory: Option<u64>,
@@ -23,6 +43,8 @@ pub(crate) struct MemoryReport {
     pub(crate) memory_by_class: HashMap<String, u64>,
     /// Number of client connections across all listeners when Dragonfly collected INFO CLIENTS.
     pub(crate) connected_clients: Option<u64>,
+    /// UTC time when Wyrm finished collecting this snapshot.
+    pub(crate) collected_at: DateTime<Utc>,
 }
 
 impl MemoryReport {
@@ -34,6 +56,21 @@ impl MemoryReport {
             rss_gap_bytes: snapshot.rss_gap_bytes(),
             memory_by_class,
             connected_clients: snapshot.connected_clients,
+            collected_at: Utc::now(),
+        }
+    }
+
+    pub(crate) fn delta_since(&self, baseline: &MemoryReport) -> MemoryDelta {
+        let connected_clients = delta(self.connected_clients, baseline.connected_clients);
+        let connection_bytes = delta(
+            self.memory_by_class.get("connection").copied(),
+            baseline.memory_by_class.get("connection").copied(),
+        );
+        MemoryDelta {
+            from: baseline.collected_at,
+            to: self.collected_at,
+            connected_clients,
+            connection_bytes,
         }
     }
 }
@@ -108,6 +145,7 @@ pub(crate) fn parse_memory_info(input: &str) -> anyhow::Result<MemorySnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::parser::ValueSource::DefaultValue;
 
     #[test]
     fn rss_gap_bytes_cases() {
@@ -146,5 +184,31 @@ snapshot_serialization_bytes:65536
         assert_eq!(p.used_memory, Some(1048576));
         assert_eq!(p.named_consumers.pipeline_cache_bytes, Some(128));
         assert_eq!(p.named_consumers.snapshot_serialization_bytes, Some(65536));
+    }
+
+    #[test]
+    fn delta_of_reports() {
+        let report = |clients| {
+            let snapshot = MemorySnapshot {
+                connected_clients: clients,
+                ..Default::default()
+            };
+            MemoryReport::new(
+                snapshot,
+                HashMap::from([("connection".to_owned(), clients.unwrap_or(0))]),
+            )
+        };
+
+        let before = report(Some(2));
+        let after = report(Some(88));
+
+        assert_eq!(after.delta_since(&before).connected_clients, Some(86));
+        assert_eq!(before.delta_since(&after).connected_clients, Some(-86));
+        assert_eq!(after.delta_since(&before).connection_bytes, Some(86));
+
+        let change = after.delta_since(&before);
+        assert_eq!(change.connection_bytes, Some(86));
+        assert_eq!(change.from, before.collected_at);
+        assert_eq!(change.to, after.collected_at);
     }
 }
