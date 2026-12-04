@@ -2,13 +2,27 @@ use crate::parsing::info_iterator;
 use rmcp::schemars;
 use std::collections::HashMap;
 
+/// Memory usage and client connection count for one Dragonfly instance.
+/// A null value means the measurement was unavailable.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct MemoryReport {
+    /// Heap usage in bytes reported by Dragonfly's INFO MEMORY.
     pub(crate) used_memory: Option<u64>,
+    /// Resident set size (RSS) of the Dragonfly process in bytes.
     pub(crate) used_memory_rss: Option<u64>,
+    /// Dragonfly's configured memory limit in bytes. Process RSS can exceed this value.
     pub(crate) maxmemory: Option<u64>,
+    /// Signed difference in bytes, calculated as used_memory_rss minus used_memory.
+    /// Identifying the cause of a gap requires additional evidence.
     pub(crate) rss_gap_bytes: Option<i128>,
+    /// Gauges in bytes from Dragonfly's metrics endpoint, keyed by class. object_used measures
+    /// object storage and table_used measures table storage. connection estimates direct memory
+    /// for active non-replication-flow connections. client_read_buffer measures input buffer
+    /// capacity separately. fiberstack_vms measures virtual memory for fiber stacks. Use these
+    /// gauges individually; their sum does not represent total RSS.
     pub(crate) memory_by_class: HashMap<String, u64>,
+    /// Number of client connections across all listeners when Dragonfly collected INFO CLIENTS.
+    pub(crate) connected_clients: Option<u64>,
 }
 
 impl MemoryReport {
@@ -19,6 +33,7 @@ impl MemoryReport {
             maxmemory: snapshot.maxmemory,
             rss_gap_bytes: snapshot.rss_gap_bytes(),
             memory_by_class,
+            connected_clients: snapshot.connected_clients,
         }
     }
 }
@@ -42,6 +57,7 @@ pub(crate) struct MemorySnapshot {
     pub(crate) used_memory_rss: Option<u64>,
     pub(crate) maxmemory: Option<u64>,
     pub(crate) named_consumers: MemoryConsumers,
+    pub(crate) connected_clients: Option<u64>,
 }
 
 impl MemorySnapshot {
@@ -82,6 +98,7 @@ pub(crate) fn parse_memory_info(input: &str) -> anyhow::Result<MemorySnapshot> {
             "snapshot_serialization_bytes" => {
                 set_bytes!(v, s.named_consumers.snapshot_serialization_bytes)
             }
+            "connected_clients" => set_bytes!(v, s.connected_clients),
             _ => {}
         }
     }

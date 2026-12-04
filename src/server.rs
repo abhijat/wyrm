@@ -30,7 +30,7 @@ impl Wyrm {
     }
 
     async fn collect_memory_report(&self) -> anyhow::Result<MemoryReport> {
-        let info = self.run_command("INFO MEMORY").await?;
+        let info = self.run_command("INFO MEMORY CLIENTS").await?;
         let snapshot = parse_memory_info(&info)?;
 
         let samples = samples(&self.metrics.fetch().await?)?;
@@ -40,11 +40,12 @@ impl Wyrm {
     }
 
     #[tool(
-        description = "Return a point-in-time report of Dragonfly memory usage in bytes \
-        including process RSS, used memory, the configured memory limit, \
-        the RSS-minus-used-memory gap, and usage by memory class."
+        description = "Inspect current memory usage on one Dragonfly instance. Returns heap usage, \
+        process RSS, RSS minus heap usage, the configured memory limit, and gauges by memory class. \
+        Memory values are in bytes. Includes the current client connection count for interpreting \
+        connection memory usage."
     )]
-    async fn report_memory(&self) -> CallResult<MemoryReport> {
+    async fn report_memory(&self) -> Result<Json<MemoryReport>, String> {
         let report = self
             .collect_memory_report()
             .await
@@ -52,5 +53,3 @@ impl Wyrm {
         Ok(Json(report))
     }
 }
-
-type CallResult<T> = Result<Json<T>, String>;

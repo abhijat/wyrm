@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use redis::aio::MultiplexedConnection;
-use redis::{Client, ConnectionLike};
+use redis::{Client, ConnectionLike, InfoDict};
 use rmcp::model::CallToolRequestParams;
 use rmcp::serde_json::{Value, json};
 use rmcp::service::RunningService;
@@ -153,6 +153,19 @@ async fn empty_instance_reports_memory() -> Result<()> {
     Ok(())
 }
 
+async fn capture_report(wyrm: &WyrmClient, phase: &str) -> Result<Value> {
+    let report = report_memory(&wyrm).await?;
+    let path = format!("/tmp/{}.json", phase);
+    fs::write(path, &serde_json::to_string_pretty(&report)?)?;
+    Ok(report)
+}
+
+fn class_bytes(report: &Value, class: &str) -> Result<u64> {
+    report["memory_by_class"][class]
+        .as_u64()
+        .context("report is missing object_used field")
+}
+
 #[tokio::test]
 #[ignore = "launches a dragonfly hardcoded binary"]
 async fn setting_strings_increases_obj_bytes() -> Result<()> {
@@ -161,22 +174,8 @@ async fn setting_strings_increases_obj_bytes() -> Result<()> {
 
     let mut conn = dfly.conn().await?;
 
-    macro_rules! save_report {
-        ($var:ident) => {
-            let $var = report_memory(&wyrm).await?;
-            let path = format!("/tmp/{}.json", stringify!($var));
-            fs::write(path, &serde_json::to_string_pretty(&$var)?)?;
-        };
-    }
-
-    save_report!(before);
-    let obj_bytes = |report: &Value| {
-        report["memory_by_class"]["object_used"]
-            .as_u64()
-            .context("report is missing object_used field")
-    };
-
-    let baseline = obj_bytes(&before)?;
+    let baseline_report = capture_report(&wyrm, "baseline").await?;
+    let baseline = class_bytes(&baseline_report, "object_used")?;
 
     let objects_to_make = 32;
     let set_keys = async |conn: &mut MultiplexedConnection, payload: Vec<u8>| -> Result<()> {
@@ -191,16 +190,16 @@ async fn setting_strings_increases_obj_bytes() -> Result<()> {
     };
     set_keys(&mut conn, vec![b'p'; 64 * 1024]).await?;
 
-    save_report!(after);
-    let after_set = obj_bytes(&after)?;
+    let ascii = capture_report(&wyrm, "after_ascii_set").await?;
+    let after_set = class_bytes(&ascii, "object_used")?;
 
     let keys: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
     assert_eq!(keys, objects_to_make);
 
     set_keys(&mut conn, vec![0xff_u8; 64 * 1024]).await?;
-    save_report!(after_bin);
+    let binary_report = capture_report(&wyrm, "after_binary_set").await?;
+    let binary = class_bytes(&binary_report, "object_used")?;
 
-    let binary = obj_bytes(&after_bin)?;
     assert!(
         after_set > baseline && binary > after_set,
         "object_used did not grow as expected: {baseline} -> {after_set} -> {binary}"
@@ -222,7 +221,74 @@ async fn setting_strings_increases_obj_bytes() -> Result<()> {
     let keys: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
     assert_eq!(keys, 0);
 
-    save_report!(after_delete);
-    assert_eq!(obj_bytes(&after_delete)?, 0);
+    let after_delete = capture_report(&wyrm, "after_delete").await?;
+    assert_eq!(class_bytes(&after_delete, "object_used")?, 0);
+
+    Ok(())
+}
+
+async fn connected_clients(report: &Value) -> Result<u64> {
+    report["connected_clients"]
+        .as_u64()
+        .context("Missing connected clients field")
+}
+
+#[tokio::test]
+#[ignore = "hardcoded path"]
+async fn connection_dominated_workload() -> Result<()> {
+    let dfly = TestDfly::start().await?;
+    let wyrm = start_wyrm(&dfly).await?;
+
+    let mut conn = dfly.conn().await?;
+
+    let clients_before = capture_report(&wyrm, "clients_before").await?;
+    let baseline_clients = connected_clients(&clients_before).await?;
+
+    let mut clients = Vec::new();
+    for _ in 0..32 {
+        clients.push(dfly.conn().await?);
+    }
+
+    let while_connected = capture_report(&wyrm, "while_connected").await?;
+    assert_eq!(
+        connected_clients(&while_connected).await?,
+        baseline_clients + 32
+    );
+    drop(clients);
+
+    let mut poller = async || -> Result<()> {
+        loop {
+            let info: InfoDict = redis::cmd("INFO")
+                .arg("CLIENTS")
+                .query_async(&mut conn)
+                .await?;
+            let count: u64 = info
+                .get("connected_clients")
+                .context("no connected_clients field!")?;
+            if count == baseline_clients {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), poller())
+        .await
+        .with_context(|| {
+            format!("timed out waiting for connection count to go to {baseline_clients}")
+        })??;
+    let after_clients_gone = capture_report(&wyrm, "after_clients_gone").await?;
+
+    let before = class_bytes(&clients_before, "connection")?;
+    let open = class_bytes(&while_connected, "connection")?;
+    let closed = class_bytes(&after_clients_gone, "connection")?;
+
+    assert!(open > before, "opening conns: {before} -> {open} bytes");
+    assert!(closed < open, "closing conns: {open} -> {closed} bytes");
+
+    let objects = class_bytes(&clients_before, "object_used")?;
+    assert_eq!(class_bytes(&while_connected, "object_used")?, objects);
+    assert_eq!(class_bytes(&after_clients_gone, "object_used")?, objects);
+
     Ok(())
 }
