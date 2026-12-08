@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use rmcp::schemars;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+const MIB: u64 = 1024 * 1024;
+
 /// Each change is the current value minus the baseline value. Zero means the endpoint
 /// values were equal. A null change means the measurement was missing from either snapshot.
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -51,7 +53,33 @@ impl MemoryDelta {
                 ),
             })
         }
+
+        findings.extend(self.client_read_buffer_growth());
         findings
+    }
+
+    fn client_read_buffer_growth(&self) -> Option<Finding> {
+        if self.connected_clients != Some(0) {
+            return None;
+        }
+
+        let read_buffer_growth = self
+            .memory_by_class
+            .get("client_read_buffer")
+            .copied()
+            .flatten()?;
+
+        if read_buffer_growth < i128::from(MIB) {
+            return None;
+        }
+
+        Some(Finding {
+            id: FindingId::ClientReadBuffersGrowWithStableClientCount,
+            message: format!(
+                "Client count unchanged but read buffers grew by {} bytes",
+                read_buffer_growth
+            ),
+        })
     }
 }
 
@@ -221,14 +249,15 @@ pub(crate) fn parse_memory_info(input: &str) -> anyhow::Result<MemorySnapshot> {
     Ok(s)
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FindingId {
     AllocWasteDominatedByBlockSize,
     DataHeapUsageFellCommittedFlat,
+    ClientReadBuffersGrowWithStableClientCount,
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema, Debug)]
 pub(crate) struct Finding {
     /// Stable identifier of the rule that matched. Use this field to select findings in code.
     pub(crate) id: FindingId,
@@ -277,6 +306,39 @@ snapshot_serialization_bytes:65536
         assert_eq!(p.used_memory, Some(1048576));
         assert_eq!(p.named_consumers.pipeline_cache_bytes, Some(128));
         assert_eq!(p.named_consumers.snapshot_serialization_bytes, Some(65536));
+    }
+
+    #[test]
+    fn client_read_buffer_growth_cases() {
+        let report = |num_clients: Option<u64>, buffer_bytes: Option<u64>| {
+            let mut classes = HashMap::new();
+            if let Some(bytes) = buffer_bytes {
+                classes.insert("client_read_buffer".to_owned(), bytes);
+            }
+
+            MemoryReport::new(
+                MemorySnapshot {
+                    connected_clients: num_clients,
+                    ..Default::default()
+                },
+                classes,
+                AllocatorReport::empty(),
+            )
+        };
+
+        let baseline = report(Some(4), Some(MIB));
+
+        for clients in [Some(10), Some(3), None] {
+            let findings = report(clients, Some(2 * MIB))
+                .delta_since(&baseline)
+                .findings();
+            assert!(
+                !findings
+                    .iter()
+                    .any(|f| f.id == FindingId::ClientReadBuffersGrowWithStableClientCount),
+                "unexpected read-buffer finding with current client count {clients:?}"
+            );
+        }
     }
 
     #[test]
