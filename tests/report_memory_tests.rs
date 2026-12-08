@@ -353,5 +353,19 @@ async fn alternating_deletes_for_allocator_delta() -> Result<()> {
             .as_i64()
             .context("missing data_total used_bytes")?;
     assert!(used_bytes_after < 0);
+
+    let findings = frag_report["findings"].as_array().context("no findings")?;
+    assert!(
+        findings
+            .iter()
+            .find(|f| f["id"].as_str() == Some("data_heap_usage_fell_committed_flat"))
+            .is_some()
+    );
+    assert!(
+        findings
+            .iter()
+            .find(|f| f["id"].as_str() == Some("alloc_waste_dominated_by_block_size"))
+            .is_some()
+    );
     Ok(())
 }

@@ -1,3 +1,4 @@
+use crate::memory::{Finding, FindingId};
 use anyhow::{Context, anyhow, bail, ensure};
 use rmcp::schemars;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +17,14 @@ enum ArenaSection {
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct AllocStats {
+    /// Virtual address space reserved for allocator blocks, in bytes.
     pub(crate) reserved_bytes: u64,
+    /// Bytes of reserved capacity the allocator has committed for blocks.
     pub(crate) committed_bytes: u64,
+    /// Bytes occupied by allocated blocks, counted at their allocator block size.
     pub(crate) used_bytes: u64,
+    /// Unused committed capacity in bytes. Each size class contributes the positive part
+    /// of committed bytes minus used bytes.
     pub(crate) wasted_bytes: u64,
 }
 
@@ -53,21 +59,31 @@ impl AllocStats {
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct AllocStatsDelta {
+    /// Signed change in the virtual address space reserved for blocks, in bytes.
     pub(crate) reserved_bytes: i128,
+    /// Signed change in committed allocator capacity, in bytes. Zero means the total was
+    /// the same at both snapshots.
     pub(crate) committed_bytes: i128,
+    /// Signed change in bytes occupied by allocated blocks. A negative value means usage fell.
     pub(crate) used_bytes: i128,
+    /// Signed change in unused committed capacity, in bytes. A positive value means more
+    /// committed space was unused at the current snapshot.
     pub(crate) wasted_bytes: i128,
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct AllocatorReportDelta {
-    data_total: AllocStatsDelta,
-    backing_total: AllocStatsDelta,
+    /// Changes in the data heap, measured from its aggregate totals at both snapshots.
+    pub(crate) data_total: AllocStatsDelta,
+    /// Changes in the backing heap, measured from its aggregate totals at both snapshots.
+    pub(crate) backing_total: AllocStatsDelta,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-struct ArenaSummary {
+pub(crate) struct ArenaSummary {
+    /// Allocator statistics keyed by block size in bytes. JSON represents each key as a decimal string.
     size_classes: BTreeMap<u64, AllocStats>,
+    /// Sum of the size-class rows in this summary, in bytes.
     total: AllocStats,
 }
 
@@ -79,9 +95,13 @@ impl ArenaSummary {
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct ArenaSnapshot {
+    /// Heap sampled by this arena summary, either data or backing.
     heap: HeapKind,
+    /// Per-shard allocator summaries keyed by Dragonfly shard ID.
     threads: BTreeMap<u64, ArenaSummary>,
-    aggregate: ArenaSummary,
+    /// Combined size classes and totals across the shards in threads. Use this summary once
+    /// when calculating heap-wide usage.
+    pub(crate) aggregate: ArenaSummary,
 }
 
 impl ArenaSnapshot {
@@ -92,11 +112,40 @@ impl ArenaSnapshot {
             aggregate: Default::default(),
         }
     }
+
+    fn concentrated_waste(&self) -> Option<Finding> {
+        const MIN_CLASS_WASTE_BYTES: u64 = 1024 * 1024;
+
+        let total_waste = self.aggregate.total.wasted_bytes;
+
+        let top = rank_waste(&self.aggregate).into_iter().next()?;
+        if top.wasted_bytes < MIN_CLASS_WASTE_BYTES
+            || u128::from(top.wasted_bytes) * 2 < u128::from(total_waste)
+        {
+            return None;
+        }
+
+        let top_share = 100.0 * top.wasted_bytes as f64 / total_waste as f64;
+        let heap = match self.heap {
+            HeapKind::Data => "data",
+            HeapKind::Backing => "backing",
+        };
+        Some(Finding {
+            id: FindingId::AllocWasteDominatedByBlockSize,
+            message: format!(
+                "The {}-byte size class accounts for {top_share:.1}% of unused committed capacity \
+                 in the {heap} heap ({} of {total_waste} bytes).",
+                top.block_size_bytes, top.wasted_bytes
+            ),
+        })
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct AllocatorReport {
+    /// Shard data heaps sampled by MEMORY ARENA SUMMARY.
     pub(crate) data: ArenaSnapshot,
+    /// Shard threads’ mimalloc backing heaps sampled by MEMORY ARENA SUMMARY BACKING.
     pub(crate) backing: ArenaSnapshot,
 }
 
@@ -122,6 +171,16 @@ impl AllocatorReport {
                 .total
                 .delta_since(&baseline.backing.aggregate.total),
         }
+    }
+
+    pub(crate) fn findings(&self) -> Vec<Finding> {
+        [
+            self.data.concentrated_waste(),
+            self.backing.concentrated_waste(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 }
 

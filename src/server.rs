@@ -1,5 +1,5 @@
 use crate::arena::{AllocatorReport, HeapKind, parse_arena_summary};
-use crate::memory::{MemoryDelta, MemoryReport, parse_memory_info};
+use crate::memory::{Finding, MemoryDelta, MemoryReport, parse_memory_info};
 use crate::metrics::{MetricsCollector, memory_by_class, samples};
 use anyhow::Context;
 use redis::aio::ConnectionManager;
@@ -52,11 +52,12 @@ impl Wyrm {
     }
 
     #[tool(
-        description = "Inspect current Dragonfly heap usage, process RSS, RSS minus heap usage, \
-        memory limit, memory by class (all in bytes), and connected client count. Call with no \
-        arguments to take a snapshot. To compare two snapshots, pass the earlier report from \
-        the same instance as baseline. The response adds net changes in client count, heap usage, \
-        process RSS, the RSS-minus-heap gap, the configured limit, and each reported memory class."
+        description = "Inspect Dragonfly heap usage, process RSS, the RSS-minus-heap gap, the memory limit, \
+        memory by class, connected client count, and allocator statistics for the data and backing \
+        heaps. Call with no arguments to capture a snapshot. Pass an earlier report from the same \
+        instance as baseline to see net changes in these measurements, including reserved, committed, \
+        used, and wasted bytes for each heap. Findings highlight observed patterns such as data heap \
+        usage falling while committed capacity stays flat and wasted bytes grow."
     )]
     async fn report_memory(
         &self,
@@ -67,7 +68,13 @@ impl Wyrm {
             .await
             .map_err(|err| format!("Failed to collect memory report: {err:#}"))?;
         let delta = baseline.map(|baseline| current.delta_since(&baseline));
-        Ok(Json(ReportMemoryResponse { current, delta }))
+        let mut findings = current.findings();
+        findings.extend(delta.as_ref().map(|d| d.findings()).unwrap_or_default());
+        Ok(Json(ReportMemoryResponse {
+            current,
+            delta,
+            findings,
+        }))
     }
 }
 
@@ -87,4 +94,8 @@ struct ReportMemoryResponse {
     /// Net changes from the supplied baseline to the current snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     delta: Option<MemoryDelta>,
+
+    /// Observations from comparing the current snapshot with the baseline. The array is empty
+    /// when the caller omits the baseline or no finding rule matches the observed changes.
+    findings: Vec<Finding>,
 }

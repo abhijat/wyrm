@@ -27,7 +27,32 @@ pub(crate) struct MemoryDelta {
     /// RSS increased relative to heap usage. Null if either gap is missing or the difference
     /// exceeds the signed integer range.
     rss_gap_bytes: Option<i128>,
+    /// Net changes in reserved, committed, used, and wasted bytes for each heap across all
+    /// reported shards. Each change is the current heap total minus its baseline total.
     allocator_report_delta: AllocatorReportDelta,
+}
+
+impl MemoryDelta {
+    pub(crate) fn findings(&self) -> Vec<Finding> {
+        let mut findings = vec![];
+        let data = &self.allocator_report_delta.data_total;
+
+        let used_bytes = data.used_bytes;
+        let committed_bytes = data.committed_bytes;
+        let wasted_bytes = data.wasted_bytes;
+
+        if used_bytes < 0 && committed_bytes == 0 && wasted_bytes > 0 {
+            findings.push(Finding {
+                id: FindingId::DataHeapUsageFellCommittedFlat,
+                message: format!(
+                    "Since the baseline, data heap usage fell by {} bytes. Committed capacity stayed \
+                     flat and unused capacity grew by {wasted_bytes} bytes.",
+                    used_bytes.unsigned_abs()
+                ),
+            })
+        }
+        findings
+    }
 }
 
 fn delta(after: Option<u64>, before: Option<u64>) -> Option<i128> {
@@ -123,6 +148,10 @@ impl MemoryReport {
             allocator_report_delta,
         }
     }
+
+    pub(crate) fn findings(&self) -> Vec<Finding> {
+        self.allocator_report.findings()
+    }
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize, schemars::JsonSchema)]
@@ -190,6 +219,21 @@ pub(crate) fn parse_memory_info(input: &str) -> anyhow::Result<MemorySnapshot> {
         }
     }
     Ok(s)
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FindingId {
+    AllocWasteDominatedByBlockSize,
+    DataHeapUsageFellCommittedFlat,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Finding {
+    /// Stable identifier of the rule that matched. Use this field to select findings in code.
+    pub(crate) id: FindingId,
+    /// Human-readable explanation of the observed change and its measured values.
+    pub(crate) message: String,
 }
 
 #[cfg(test)]
