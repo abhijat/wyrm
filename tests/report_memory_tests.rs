@@ -314,3 +314,44 @@ async fn connection_dominated_workload() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "hardcoded path"]
+async fn alternating_deletes_for_allocator_delta() -> Result<()> {
+    let dfly = TestDfly::start().await?;
+    let wyrm = start_wyrm(&dfly).await?;
+
+    let mut conn = dfly.conn().await?;
+
+    let payload = vec![0xff_u8; 1024];
+    let num_keys = 4096;
+
+    for i in 0..num_keys {
+        let key = format!("frag:{i:04}");
+        redis::cmd("SET")
+            .arg(&key)
+            .arg(&payload)
+            .query_async::<()>(&mut conn)
+            .await?;
+    }
+
+    let baseline_report = capture_report(&wyrm, "baseline", None).await?;
+
+    let keys_to_delete: Vec<_> = (0..num_keys)
+        .step_by(3)
+        .map(|i| format!("frag:{i:04}"))
+        .collect();
+    let num_deleted = redis::cmd("DEL")
+        .arg(&keys_to_delete)
+        .query_async::<usize>(&mut conn)
+        .await?;
+    assert_eq!(num_deleted, keys_to_delete.len());
+
+    let frag_report = capture_report(&wyrm, "frag", Some(&baseline_report)).await?;
+    let used_bytes_after =
+        frag_report["delta"]["allocator_report_delta"]["data_total"]["used_bytes"]
+            .as_i64()
+            .context("missing data_total used_bytes")?;
+    assert!(used_bytes_after < 0);
+    Ok(())
+}

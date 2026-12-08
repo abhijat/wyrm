@@ -1,4 +1,4 @@
-use crate::arena::AllocatorReport;
+use crate::arena::{AllocatorReport, AllocatorReportDelta};
 use crate::parsing::info_iterator;
 use chrono::{DateTime, Utc};
 use rmcp::schemars;
@@ -27,6 +27,7 @@ pub(crate) struct MemoryDelta {
     /// RSS increased relative to heap usage. Null if either gap is missing or the difference
     /// exceeds the signed integer range.
     rss_gap_bytes: Option<i128>,
+    allocator_report_delta: AllocatorReportDelta,
 }
 
 fn delta(after: Option<u64>, before: Option<u64>) -> Option<i128> {
@@ -107,6 +108,9 @@ impl MemoryReport {
             .zip(baseline.rss_gap_bytes)
             .map(|(after, before)| after.checked_sub(before))
             .flatten();
+        let allocator_report_delta = self
+            .allocator_report
+            .delta_since(&baseline.allocator_report);
         MemoryDelta {
             from: baseline.collected_at,
             to: self.collected_at,
@@ -116,6 +120,7 @@ impl MemoryReport {
             used_memory_rss,
             maxmemory,
             rss_gap_bytes,
+            allocator_report_delta,
         }
     }
 }

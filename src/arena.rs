@@ -39,12 +39,42 @@ impl AllocStats {
         self.used_bytes += other.used_bytes;
         self.wasted_bytes += other.wasted_bytes;
     }
+
+    fn delta_since(&self, baseline: &AllocStats) -> AllocStatsDelta {
+        let delta = |after: u64, before: u64| -> i128 { i128::from(after) - i128::from(before) };
+        AllocStatsDelta {
+            reserved_bytes: delta(self.reserved_bytes, baseline.reserved_bytes),
+            committed_bytes: delta(self.committed_bytes, baseline.committed_bytes),
+            used_bytes: delta(self.used_bytes, baseline.used_bytes),
+            wasted_bytes: delta(self.wasted_bytes, baseline.wasted_bytes),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct AllocStatsDelta {
+    pub(crate) reserved_bytes: i128,
+    pub(crate) committed_bytes: i128,
+    pub(crate) used_bytes: i128,
+    pub(crate) wasted_bytes: i128,
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct AllocatorReportDelta {
+    data_total: AllocStatsDelta,
+    backing_total: AllocStatsDelta,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct ArenaSummary {
     size_classes: BTreeMap<u64, AllocStats>,
     total: AllocStats,
+}
+
+impl ArenaSummary {
+    pub(crate) fn delta_since(&self, baseline: &ArenaSummary) -> AllocStatsDelta {
+        self.total.delta_since(&baseline.total)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -76,6 +106,21 @@ impl AllocatorReport {
         Self {
             data: ArenaSnapshot::new(HeapKind::Data),
             backing: ArenaSnapshot::new(HeapKind::Backing),
+        }
+    }
+
+    pub(crate) fn delta_since(&self, baseline: &AllocatorReport) -> AllocatorReportDelta {
+        AllocatorReportDelta {
+            data_total: self
+                .data
+                .aggregate
+                .total
+                .delta_since(&baseline.data.aggregate.total),
+            backing_total: self
+                .backing
+                .aggregate
+                .total
+                .delta_since(&baseline.backing.aggregate.total),
         }
     }
 }
