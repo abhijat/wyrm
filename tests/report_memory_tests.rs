@@ -315,6 +315,14 @@ async fn connection_dominated_workload() -> Result<()> {
     Ok(())
 }
 
+#[track_caller]
+fn assert_has_findings(v: &Value, findings_expected: &[&str]) {
+    let findings = v["findings"].as_array().expect("expected findings array");
+    for &id in findings_expected {
+        assert!(findings.iter().any(|finding| finding["id"] == id));
+    }
+}
+
 #[tokio::test]
 #[ignore = "hardcoded path"]
 async fn alternating_deletes_for_allocator_delta() -> Result<()> {
@@ -354,18 +362,57 @@ async fn alternating_deletes_for_allocator_delta() -> Result<()> {
             .context("missing data_total used_bytes")?;
     assert!(used_bytes_after < 0);
 
-    let findings = frag_report["findings"].as_array().context("no findings")?;
-    assert!(
-        findings
-            .iter()
-            .find(|f| f["id"].as_str() == Some("data_heap_usage_fell_committed_flat"))
-            .is_some()
+    assert_has_findings(
+        &frag_report,
+        &[
+            "data_heap_usage_fell_committed_flat",
+            "alloc_waste_dominated_by_block_size",
+        ],
     );
-    assert!(
-        findings
-            .iter()
-            .find(|f| f["id"].as_str() == Some("alloc_waste_dominated_by_block_size"))
-            .is_some()
-    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "hardcoded path"]
+async fn stable_num_clients_using_more_buffer() -> Result<()> {
+    let dfly = TestDfly::start().await?;
+    let wyrm = start_wyrm(&dfly).await?;
+
+    let mut conn = dfly.conn().await?;
+
+    let payload = vec![0xff_u8; 128 * 1024];
+    let key = "readbuf:payload";
+    redis::cmd("SET")
+        .arg(&key)
+        .arg(&payload)
+        .query_async::<()>(&mut conn)
+        .await?;
+
+    let num_clients = 64;
+    let mut open_conns = vec![];
+    for _ in 0..num_clients {
+        open_conns.push(dfly.conn().await?);
+    }
+
+    let readbuf_before = capture_report(&wyrm, "readbuf_before", None).await?;
+
+    for c in &mut open_conns {
+        redis::cmd("SET")
+            .arg(&key)
+            .arg(&payload)
+            .query_async::<()>(c)
+            .await?;
+    }
+    let readbuf_after = capture_report(&wyrm, "readbuf_after", Some(&readbuf_before)).await?;
+    let delta = &readbuf_after["delta"];
+    assert_eq!(delta["connected_clients"], json!(0));
+
+    let growth = &delta["memory_by_class"]["client_read_buffer"]
+        .as_i64()
+        .context("unexpected client_read_buffer delta")?;
+    assert!(*growth >= 1024 * 1024);
+
+    let id = "client_read_buffers_grow_with_stable_client_count";
+    assert_has_findings(&readbuf_after, &[id]);
     Ok(())
 }
