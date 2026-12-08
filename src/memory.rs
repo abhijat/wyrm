@@ -1,7 +1,8 @@
+use crate::arena::AllocatorReport;
 use crate::parsing::info_iterator;
 use chrono::{DateTime, Utc};
 use rmcp::schemars;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Each change is the current value minus the baseline value. Zero means the endpoint
 /// values were equal. A null change means the measurement was missing from either snapshot.
@@ -13,13 +14,39 @@ pub(crate) struct MemoryDelta {
     to: DateTime<Utc>,
     /// Signed change in the number of connected clients.
     connected_clients: Option<i128>,
-    /// Signed change in direct connection memory, in bytes, from memory_by_class.connection.
-    connection_bytes: Option<i128>,
+    /// Signed byte change for each memory class reported in either snapshot.
+    /// A class reported in only one snapshot has a null delta.
+    memory_by_class: BTreeMap<String, Option<i128>>,
+    /// Signed change in heap usage reported by Dragonfly, in bytes.
+    used_memory: Option<i128>,
+    /// Signed change in the resident set size of the Dragonfly process, in bytes.
+    used_memory_rss: Option<i128>,
+    /// Signed change in the configured memory limit, in bytes. A positive value means the limit rose.
+    maxmemory: Option<i128>,
+    /// Current RSS-minus-heap gap minus the baseline gap, in bytes. A positive value means
+    /// RSS increased relative to heap usage. Null if either gap is missing or the difference
+    /// exceeds the signed integer range.
+    rss_gap_bytes: Option<i128>,
 }
 
 fn delta(after: Option<u64>, before: Option<u64>) -> Option<i128> {
     let delta = i128::from(after?) - i128::from(before?);
     Some(delta)
+}
+
+fn class_deltas(
+    current: &HashMap<String, u64>,
+    baseline: &HashMap<String, u64>,
+) -> BTreeMap<String, Option<i128>> {
+    let mut keys: HashSet<_> = current.keys().collect();
+    keys.extend(baseline.keys());
+    keys.into_iter()
+        .map(|key| {
+            let after = current.get(key).copied();
+            let before = baseline.get(key).copied();
+            (key.clone(), delta(after, before))
+        })
+        .collect()
 }
 
 /// Memory usage and client connection count for one Dragonfly instance.
@@ -45,10 +72,18 @@ pub(crate) struct MemoryReport {
     pub(crate) connected_clients: Option<u64>,
     /// UTC time when Wyrm finished collecting this snapshot.
     pub(crate) collected_at: DateTime<Utc>,
+    /// Allocator statistics for the data and backing heaps. Within each heap, `aggregate` sums
+    /// the reported shards by block size. Use `aggregate` for totals and `threads` to see how
+    /// those totals are distributed across shards.
+    pub(crate) allocator_report: AllocatorReport,
 }
 
 impl MemoryReport {
-    pub(crate) fn new(snapshot: MemorySnapshot, memory_by_class: HashMap<String, u64>) -> Self {
+    pub(crate) fn new(
+        snapshot: MemorySnapshot,
+        memory_by_class: HashMap<String, u64>,
+        allocator_report: AllocatorReport,
+    ) -> Self {
         Self {
             used_memory: snapshot.used_memory,
             used_memory_rss: snapshot.used_memory_rss,
@@ -57,20 +92,30 @@ impl MemoryReport {
             memory_by_class,
             connected_clients: snapshot.connected_clients,
             collected_at: Utc::now(),
+            allocator_report,
         }
     }
 
     pub(crate) fn delta_since(&self, baseline: &MemoryReport) -> MemoryDelta {
         let connected_clients = delta(self.connected_clients, baseline.connected_clients);
-        let connection_bytes = delta(
-            self.memory_by_class.get("connection").copied(),
-            baseline.memory_by_class.get("connection").copied(),
-        );
+        let memory_by_class = class_deltas(&self.memory_by_class, &baseline.memory_by_class);
+        let used_memory = delta(self.used_memory, baseline.used_memory);
+        let used_memory_rss = delta(self.used_memory_rss, baseline.used_memory_rss);
+        let maxmemory = delta(self.maxmemory, baseline.maxmemory);
+        let rss_gap_bytes = self
+            .rss_gap_bytes
+            .zip(baseline.rss_gap_bytes)
+            .map(|(after, before)| after.checked_sub(before))
+            .flatten();
         MemoryDelta {
             from: baseline.collected_at,
             to: self.collected_at,
             connected_clients,
-            connection_bytes,
+            memory_by_class,
+            used_memory,
+            used_memory_rss,
+            maxmemory,
+            rss_gap_bytes,
         }
     }
 }
@@ -145,7 +190,6 @@ pub(crate) fn parse_memory_info(input: &str) -> anyhow::Result<MemorySnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::parser::ValueSource::DefaultValue;
 
     #[test]
     fn rss_gap_bytes_cases() {
@@ -196,6 +240,7 @@ snapshot_serialization_bytes:65536
             MemoryReport::new(
                 snapshot,
                 HashMap::from([("connection".to_owned(), clients.unwrap_or(0))]),
+                AllocatorReport::empty(),
             )
         };
 
@@ -204,10 +249,8 @@ snapshot_serialization_bytes:65536
 
         assert_eq!(after.delta_since(&before).connected_clients, Some(86));
         assert_eq!(before.delta_since(&after).connected_clients, Some(-86));
-        assert_eq!(after.delta_since(&before).connection_bytes, Some(86));
 
         let change = after.delta_since(&before);
-        assert_eq!(change.connection_bytes, Some(86));
         assert_eq!(change.from, before.collected_at);
         assert_eq!(change.to, after.collected_at);
     }

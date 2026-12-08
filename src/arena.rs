@@ -1,8 +1,8 @@
-use anyhow::{anyhow, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use rmcp::schemars;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HeapKind {
     Data,
@@ -14,7 +14,7 @@ enum ArenaSection {
     Aggregate,
 }
 
-#[derive(Clone, Copy, Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct AllocStats {
     pub(crate) reserved_bytes: u64,
     pub(crate) committed_bytes: u64,
@@ -41,12 +41,13 @@ impl AllocStats {
     }
 }
 
-#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+#[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct ArenaSummary {
     size_classes: BTreeMap<u64, AllocStats>,
     total: AllocStats,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct ArenaSnapshot {
     heap: HeapKind,
     threads: BTreeMap<u64, ArenaSummary>,
@@ -59,6 +60,22 @@ impl ArenaSnapshot {
             heap: heap_kind,
             threads: Default::default(),
             aggregate: Default::default(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct AllocatorReport {
+    pub(crate) data: ArenaSnapshot,
+    pub(crate) backing: ArenaSnapshot,
+}
+
+impl AllocatorReport {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            data: ArenaSnapshot::new(HeapKind::Data),
+            backing: ArenaSnapshot::new(HeapKind::Backing),
         }
     }
 }
@@ -138,9 +155,7 @@ pub(crate) fn parse_arena_summary(input: &str, heap: HeapKind) -> anyhow::Result
 }
 
 fn parse_thread_id(row: &str) -> anyhow::Result<u64> {
-    let thread_id = row
-        .strip_suffix(':')
-        .ok_or_else(|| anyhow!("memory arena unexpected structure"))?;
+    let thread_id = row.strip_suffix(':').context("unexpected thread id!")?;
     let thread_id = thread_id.parse()?;
     Ok(thread_id)
 }
@@ -152,35 +167,6 @@ pub(crate) struct SizeClassWaste {
     pub(crate) used_bytes: u64,
     pub(crate) wasted_bytes: u64,
     pub(crate) waste_percent: Option<f64>,
-}
-
-#[derive(serde::Serialize, schemars::JsonSchema)]
-pub(crate) struct CompactArenaReport {
-    pub(crate) heap: HeapKind,
-    pub(crate) total: AllocStats,
-    pub(crate) top_waste_classes: Vec<SizeClassWaste>,
-    pub(crate) waste_class_count: usize,
-    pub(crate) top_waste_classes_truncated: bool,
-}
-
-impl ArenaSnapshot {
-    pub(crate) fn compact_report(&self) -> CompactArenaReport {
-        let ranked_waste = rank_waste(&self.aggregate);
-        let waste_class_count = ranked_waste.len();
-        let mut top_waste_classes = ranked_waste;
-        top_waste_classes.truncate(5);
-        CompactArenaReport {
-            heap: self.heap,
-            total: self.aggregate.total,
-            top_waste_classes_truncated: waste_class_count > top_waste_classes.len(),
-            top_waste_classes,
-            waste_class_count,
-        }
-    }
-
-    pub(crate) fn compare(&self, after: &Self) -> ArenaComparison {
-        compare_arenas(self, after)
-    }
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use redis::aio::MultiplexedConnection;
-use redis::{Client, ConnectionLike, InfoDict};
+use redis::{Client, InfoDict};
 use rmcp::model::CallToolRequestParams;
 use rmcp::serde_json::{Value, json};
 use rmcp::service::RunningService;
@@ -76,6 +76,8 @@ impl TestDfly {
                 "--port=16379",
                 "--proactor_threads=1",
                 "--maxmemory=1G",
+                "--omit_basic_usage",
+                "--minloglevel=2",
             ])
             .arg("--dir")
             .arg(data_dir.path())
@@ -125,10 +127,13 @@ async fn start_wyrm(dfly: &TestDfly) -> Result<WyrmClient> {
     Ok(client)
 }
 
-async fn report_memory(wyrm_client: &WyrmClient) -> Result<Value> {
-    let reply = wyrm_client
-        .call_tool(CallToolRequestParams::new("report_memory"))
-        .await?;
+async fn report_memory(wyrm_client: &WyrmClient, baseline: Option<&Value>) -> Result<Value> {
+    let mut request = CallToolRequestParams::new("report_memory");
+    if let Some(baseline) = baseline {
+        let args = [("baseline".to_owned(), baseline.clone())];
+        request = request.with_arguments(args.into_iter().collect());
+    }
+    let reply = wyrm_client.call_tool(request).await?;
     ensure!(
         reply.is_error != Some(true),
         "report memory failed: {:?}",
@@ -145,16 +150,19 @@ async fn empty_instance_reports_memory() -> Result<()> {
     let dfly = TestDfly::start().await?;
     let wyrm = start_wyrm(&dfly).await?;
 
-    let report = report_memory(&wyrm).await?;
+    let report = report_memory(&wyrm, None).await?;
+    assert_eq!(report["maxmemory"], json!(1 << 30));
 
-    assert_eq!(report.as_object().unwrap()["maxmemory"], json!(1073741824));
+    for section in ["data", "backing"] {
+        assert!(report["allocator_report"][section]["aggregate"]["size_classes"].is_object());
+    }
     wyrm.cancel().await?;
 
     Ok(())
 }
 
-async fn capture_report(wyrm: &WyrmClient, phase: &str) -> Result<Value> {
-    let report = report_memory(&wyrm).await?;
+async fn capture_report(wyrm: &WyrmClient, phase: &str, baseline: Option<&Value>) -> Result<Value> {
+    let report = report_memory(&wyrm, baseline).await?;
     let path = format!("/tmp/{}.json", phase);
     fs::write(path, &serde_json::to_string_pretty(&report)?)?;
     Ok(report)
@@ -174,7 +182,7 @@ async fn setting_strings_increases_obj_bytes() -> Result<()> {
 
     let mut conn = dfly.conn().await?;
 
-    let baseline_report = capture_report(&wyrm, "baseline").await?;
+    let baseline_report = capture_report(&wyrm, "baseline", None).await?;
     let baseline = class_bytes(&baseline_report, "object_used")?;
 
     let objects_to_make = 32;
@@ -190,14 +198,14 @@ async fn setting_strings_increases_obj_bytes() -> Result<()> {
     };
     set_keys(&mut conn, vec![b'p'; 64 * 1024]).await?;
 
-    let ascii = capture_report(&wyrm, "after_ascii_set").await?;
+    let ascii = capture_report(&wyrm, "after_ascii_set", None).await?;
     let after_set = class_bytes(&ascii, "object_used")?;
 
     let keys: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
     assert_eq!(keys, objects_to_make);
 
     set_keys(&mut conn, vec![0xff_u8; 64 * 1024]).await?;
-    let binary_report = capture_report(&wyrm, "after_binary_set").await?;
+    let binary_report = capture_report(&wyrm, "after_binary_set", None).await?;
     let binary = class_bytes(&binary_report, "object_used")?;
 
     assert!(
@@ -221,9 +229,12 @@ async fn setting_strings_increases_obj_bytes() -> Result<()> {
     let keys: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
     assert_eq!(keys, 0);
 
-    let after_delete = capture_report(&wyrm, "after_delete").await?;
+    let after_delete = capture_report(&wyrm, "after_delete", Some(&binary_report)).await?;
     assert_eq!(class_bytes(&after_delete, "object_used")?, 0);
-
+    let obj_used_delta = &after_delete["delta"]["memory_by_class"]["object_used"]
+        .as_i64()
+        .context("not a number")?;
+    assert_eq!(*obj_used_delta, -i64::try_from(binary)?);
     Ok(())
 }
 
@@ -241,7 +252,7 @@ async fn connection_dominated_workload() -> Result<()> {
 
     let mut conn = dfly.conn().await?;
 
-    let clients_before = capture_report(&wyrm, "clients_before").await?;
+    let clients_before = capture_report(&wyrm, "clients_before", None).await?;
     let baseline_clients = connected_clients(&clients_before).await?;
 
     let mut clients = Vec::new();
@@ -249,7 +260,7 @@ async fn connection_dominated_workload() -> Result<()> {
         clients.push(dfly.conn().await?);
     }
 
-    let while_connected = capture_report(&wyrm, "while_connected").await?;
+    let while_connected = capture_report(&wyrm, "while_connected", None).await?;
     assert_eq!(
         connected_clients(&while_connected).await?,
         baseline_clients + 32
@@ -288,7 +299,7 @@ async fn connection_dominated_workload() -> Result<()> {
         .with_context(|| {
             format!("timed out waiting for connection count to go to {baseline_clients}")
         })??;
-    let after_clients_gone = capture_report(&wyrm, "after_clients_gone").await?;
+    let after_clients_gone = capture_report(&wyrm, "after_clients_gone", None).await?;
 
     let before = class_bytes(&clients_before, "connection")?;
     let open = class_bytes(&while_connected, "connection")?;
